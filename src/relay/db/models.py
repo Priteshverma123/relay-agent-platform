@@ -155,6 +155,23 @@ class Workflow(Base):
     created_at: Mapped[datetime] = _ts()
 
 
+class OutboxMessage(Base):
+    """External side effects. With real credentials this is an audit copy of what was sent; without
+    them (dry-run integrations) it is the *only* place the effect goes, so the console can show
+    exactly what Relay would have posted to GitHub, Slack, Jira or Notion."""
+
+    __tablename__ = "outbox"
+    id: Mapped[uuid.UUID] = _pk()
+    tenant_id: Mapped[uuid.UUID] = _tenant()
+    run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
+    integration: Mapped[str] = mapped_column(String(30))  # github | slack | jira | notion
+    action: Mapped[str] = mapped_column(String(60))
+    target: Mapped[str] = mapped_column(String(300))
+    payload: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    dry_run: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = _ts()
+
+
 # --------------------------------------------------------------------------- memory
 class MemoryFact(Base):
     """Semantic memory: bi-temporal facts with provenance and a taint label."""
@@ -220,4 +237,4 @@ class ReviewFeedback(Base):
 
 
 TENANT_TABLES = ["agent_configs", "runs", "run_events", "tool_calls", "approvals", "audit_log", "workflows",
-                 "memory_facts", "episodes", "playbooks", "review_feedback"]
+                 "outbox", "memory_facts", "episodes", "playbooks", "review_feedback"]

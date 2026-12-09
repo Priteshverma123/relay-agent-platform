@@ -24,14 +24,14 @@ from langgraph.types import interrupt
 from pydantic import BaseModel
 
 from relay.common.telemetry import GenAI, span
-from relay.core.budget import BudgetGuard, Spent
+from relay.core.budget import Spent
 from relay.core.condenser import condense, deterministic_summary
 from relay.core.events import Event, EventSink, EventType
 from relay.core.stuck import Recovery, StuckDetector
 from relay.core.toolrouter import PlannedCall, ToolRouter
 from relay.llm.client import LLM, structured
-from relay.security.policy import Decision, PolicyDecision, ToolClass
 from relay.security.analyzers import Risk
+from relay.security.policy import Decision, PolicyDecision, ToolClass
 
 
 class LoopState(TypedDict, total=False):
@@ -46,6 +46,7 @@ class LoopState(TypedDict, total=False):
     status: str  # running | done | partial | aborted
     result: str
     ask_human: dict[str, Any] | None
+    stuck_signals: int  # position on the stuck-recovery ladder; persisted so a resume can't reset it
 
 
 class GoalVerdict(BaseModel):
@@ -61,13 +62,18 @@ def _restore(state: LoopState, router: ToolRouter) -> None:
             sp.get("tool_calls", 0)
     if state.get("tainted"):
         router.taint.tainted = True
-        router.taint.sources = list(state.get("taint_sources", []))
+        for src in state.get("taint_sources", []):
+            if src not in router.taint.sources:
+                router.taint.sources.append(src)
+    if router.stuck is not None:
+        router.stuck.signals = max(router.stuck.signals, int(state.get("stuck_signals", 0)))
 
 
 def _snapshot(router: ToolRouter) -> dict[str, Any]:
     s: Spent = router.budget.spent
     return {"spent": {"usd": s.usd, "tokens": s.tokens, "steps": s.steps, "tool_calls": s.tool_calls},
-            "tainted": router.taint.tainted, "taint_sources": list(router.taint.sources)}
+            "tainted": router.taint.tainted, "taint_sources": list(router.taint.sources),
+            "stuck_signals": router.stuck.signals if router.stuck is not None else 0}
 
 
 def _planned_from(d: dict[str, Any]) -> PlannedCall:
@@ -101,7 +107,11 @@ def build_tool_loop(*, agent: str, llm: LLM, router: ToolRouter, tools: list[str
         st = router.budget.status()
         if st.exhausted or state.get("turns", 0) >= max_turns:
             reason = st.reason or "max_turns"
-            await events.append(router.run_id, Event(EventType.BUDGET, {"exhausted": reason}))
+            await events.append(router.run_id, Event(EventType.BUDGET, {
+                "exhausted": reason, "spent": router.budget.spent.to_dict(),
+                "budget": {"usd": router.budget.budget.usd, "tokens": router.budget.budget.tokens,
+                           "steps": router.budget.budget.steps, "tool_calls": router.budget.budget.tool_calls,
+                           "wall_s": router.budget.budget.wall_s}}))
             return {"status": "partial", "result": f"Stopped: budget exhausted ({reason}).", **_snapshot(router)}
         msgs, condensed = await condense(msgs, summarizer, max_tokens=context_max_tokens,
                                          keep_tokens=context_max_tokens // 3)
@@ -113,9 +123,10 @@ def build_tool_loop(*, agent: str, llm: LLM, router: ToolRouter, tools: list[str
             resp = await llm.chat(route, msgs, tools=schemas, max_tokens=4096, tenant_id=tenant_id)
         router.budget.charge_llm(resp.tokens, resp.cost_usd)
         msgs.append(resp.assistant_message())
+        # tokens/cost are recorded once, on the llm_call event (MeteredLLM); not repeated here
         await events.append(router.run_id, Event(EventType.MESSAGE, {
-            "content": resp.content, "tool_calls": [tc.get("function", {}).get("name") for tc in resp.tool_calls]},
-            tokens=resp.tokens, cost_usd=resp.cost_usd))
+            "content": resp.content, "tool_calls": [tc.get("function", {}).get("name") for tc in resp.tool_calls],
+            "budget_fraction": round(st.fraction, 3)}))
         return {"messages": msgs, "planned": [], "approved": [], "turns": state.get("turns", 0) + 1,
                 "result": resp.content if not resp.tool_calls else state.get("result", ""), **_snapshot(router)}
 
@@ -193,8 +204,9 @@ def build_tool_loop(*, agent: str, llm: LLM, router: ToolRouter, tools: list[str
         status = state.get("status") or "done"
         if status == "running":
             status = "done"
-        await events.append(router.run_id, Event(EventType.RUN_FINISHED, {"status": status,
-                                                                          "result": state.get("result", "")[:4000]}))
+        # the run itself may continue (self-review, verify, publish): RUN_FINISHED is emitted by run_graph
+        await events.append(router.run_id, Event(EventType.PHASE, {"phase": f"{prefix}loop_finished", "status": status,
+                                                                   "result": state.get("result", "")[:4000]}))
         return {"status": status}
 
     g = graph if graph is not None else StateGraph(LoopState)

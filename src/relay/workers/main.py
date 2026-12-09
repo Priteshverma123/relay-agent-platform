@@ -8,6 +8,7 @@ Job ids are idempotency keys (``run:<id>:<resume-n>``) so a double-enqueue doesn
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -32,6 +33,21 @@ async def startup(ctx: dict[str, Any]) -> None:
     configure_logging(s.log_level)
     setup_telemetry(f"{s.service_name}-worker", s.otlp_endpoint)
     ctx["rt"] = AgentRuntime(s)
+    await ctx["rt"].ensure_checkpointer()
+    await publish_worker_info(ctx["rt"])
+
+
+async def publish_worker_info(rt: AgentRuntime) -> None:
+    """The API has no Docker socket; the agent worker reports sandbox facts (runtimes, gVisor) via Redis."""
+    import orjson
+
+    info: dict[str, Any] = {"started_at": datetime.now(UTC).isoformat()}
+    try:
+        info["sandbox"] = await asyncio.to_thread(rt.sandbox_provider().info)
+    except Exception as exc:  # light worker / no socket
+        info["sandbox"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    if "error" not in info["sandbox"] or not await rt.redis.exists("relay:worker:info"):
+        await rt.redis.set("relay:worker:info", orjson.dumps(info))
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
@@ -40,7 +56,7 @@ async def shutdown(ctx: dict[str, Any]) -> None:
 
 async def execute_run(ctx: dict[str, Any], tenant_id: str, run_id: str, resume: Any = None) -> dict[str, Any]:
     res = await ctx["rt"].execute(tenant_id, uuid.UUID(run_id), resume)
-    if res.get("status") not in ("waiting_approval",):
+    if res.get("status") not in ("waiting_approval",) and not res.get("skipped"):
         await ctx["redis"].enqueue_job("consolidate", tenant_id, run_id, _queue_name=LIGHT_Q,
                                        _job_id=f"consolidate:{run_id}")
     return res
@@ -95,22 +111,21 @@ async def sandbox_janitor(ctx: dict[str, Any]) -> int:
         return 0
 
 
-class _Base:
-    on_startup = startup
-    on_shutdown = shutdown
-    redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
-    keep_result = 3600
+def _common() -> dict[str, Any]:
+    # arq reads settings from the class __dict__ only (inherited attributes are ignored), so the shared
+    # settings are spread into each worker class explicitly.
+    return {"on_startup": startup, "on_shutdown": shutdown, "keep_result": 3600,
+            "redis_settings": RedisSettings.from_dsn(get_settings().redis_url),
+            "health_check_interval": 10}  # `arq --check` (compose healthcheck) reads this key
 
 
-class AgentWorker(_Base):
-    queue_name = AGENTS_Q
-    functions = [func(execute_run, name="execute_run", timeout=3600, max_tries=1)]  # graphs checkpoint; no blind retry
-    max_jobs = 4
+AgentWorker = type("AgentWorker", (), {
+    **_common(), "queue_name": AGENTS_Q, "max_jobs": 4,
+    # graphs checkpoint after every node, so a failed job is not blindly retried
+    "functions": [func(execute_run, name="execute_run", timeout=3600, max_tries=1)]})
 
-
-class LightWorker(_Base):
-    queue_name = LIGHT_Q
-    functions = [func(consolidate, name="consolidate", timeout=600, max_tries=3)]
-    cron_jobs = [cron(cron_workflows, minute=set(range(60)), run_at_startup=False),
-                 cron(sandbox_janitor, minute={7, 37})]
-    max_jobs = 8
+LightWorker = type("LightWorker", (), {
+    **_common(), "queue_name": LIGHT_Q, "max_jobs": 8,
+    "functions": [func(consolidate, name="consolidate", timeout=600, max_tries=3)],
+    "cron_jobs": [cron(cron_workflows, minute=set(range(60)), run_at_startup=False),
+                  cron(sandbox_janitor, minute={7, 37})]})

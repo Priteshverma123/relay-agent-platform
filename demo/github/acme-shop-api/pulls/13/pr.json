@@ -1,0 +1,11 @@
+{
+  "number": 13,
+  "title": "Refactor cart pricing into typed CartLine",
+  "body": "Pure refactor: introduces a frozen `CartLine` dataclass with type hints and a module-level constant. No behaviour change; existing pricing tests pass.",
+  "state": "open",
+  "draft": false,
+  "user": {"login": "maria-ops"},
+  "author_association": "MEMBER",
+  "head": {"sha": "5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e", "ref": "refactor/cart-line", "repo": {"full_name": "acme/shop-api"}},
+  "base": {"sha": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "ref": "main", "repo": {"full_name": "acme/shop-api"}}
+}

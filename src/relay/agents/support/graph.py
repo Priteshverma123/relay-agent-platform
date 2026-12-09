@@ -74,9 +74,12 @@ def build_support_graph(*, llm: LLM, atlas: Any, jira: Any, slack: Any, engine: 
     async def answer(s: SupportState) -> dict[str, Any]:
         res = await atlas.query(s["ticket"]["question"])
         conf = confidence_of(res)
-        await events.append(run_id, Event(EventType.OBSERVATION, {"tool": "atlas.query", "confidence": conf,
-                                                                  "citations": len(res.get("citations", []))}))
-        sources = "\n".join(f"- {c.get('title')} (p.{c.get('page_start')})" for c in res.get("citations", [])[:4])
+        await events.append(run_id, Event(EventType.OBSERVATION, {
+            "tool": "kb.query", "confidence": conf, "citations": len(res.get("citations", [])),
+            "abstained": bool(res.get("abstained")), "verification": res.get("verification") or {},
+            "output": res.get("answer", "")[:1500]}))
+        sources = "\n".join(f"- {c.get('title')}" + (f" (p.{c['page_start']})" if c.get("page_start") else "")
+                            for c in res.get("citations", [])[:4])
         reply = f"{res.get('answer', '')}\n\nSources:\n{sources}" if sources else res.get("answer", "")
         return {"answer": res.get("answer", ""), "citations": res.get("citations", []), "confidence": conf,
                 "reply": reply}

@@ -1,0 +1,11 @@
+{
+  "action": "closed",
+  "repo": "acme/shop-api",
+  "pull_request": {
+    "number": 121,
+    "merged": true,
+    "title": "Fix rounding of VAT on multi-currency carts",
+    "body": "Fixes OPS-212 and OPS-219. VAT is now rounded per line in the cart currency before conversion, which removes the one-cent differences customers saw on EUR invoices.",
+    "user": {"login": "maria-ops"}
+  }
+}

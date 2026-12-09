@@ -9,11 +9,21 @@ detection is paired with an escalating recovery ladder:
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass
 from enum import StrEnum
 
 from relay.common.text import canonical_hash
+
+
+_VOLATILE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def normalize_observation(output: str) -> str:
+    """Mask volatile numbers (timings, ids, counters) so 'passed in 0.03s' and 'passed in 0.04s'
+    count as the same observation; otherwise a re-run loop never looks repeated."""
+    return _VOLATILE.sub("#", output.strip()[-2000:])
 
 
 class StuckKind(StrEnum):
@@ -44,7 +54,7 @@ class StuckDetector:
 
     def observe(self, tool: str, args: dict[str, object], output: str, *, is_error: bool) -> StuckSignal | None:
         action = canonical_hash(tool, args)[:16]
-        obs = canonical_hash(output.strip()[-2000:])[:16]
+        obs = canonical_hash(normalize_observation(output))[:16]
         empty = not output.strip() or "produced no output" in output
         self.hist.append((action, obs, is_error, empty))
         kind, detail = self._check(tool)

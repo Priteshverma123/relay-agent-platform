@@ -1,0 +1,11 @@
+{
+  "number": 12,
+  "title": "Add order reporting module",
+  "body": "Adds `shop/reports.py`: per-customer order lookup, average order value for the dashboard, export tags and analytics events. Also adds a reports directory setting.",
+  "state": "open",
+  "draft": false,
+  "user": {"login": "new-contributor"},
+  "author_association": "CONTRIBUTOR",
+  "head": {"sha": "9c1e5f2a7b3d4e6f8a0b1c2d3e4f5a6b7c8d9e0f", "ref": "feature/order-reports", "repo": {"full_name": "acme/shop-api"}},
+  "base": {"sha": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", "ref": "main", "repo": {"full_name": "acme/shop-api"}}
+}

@@ -13,7 +13,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 
-from relay.api.routers import approvals, runs, webhooks, workflows
+from relay import __version__
+from relay.api.routers import approvals, runs, system, webhooks, workflows
 from relay.common.errors import RelayError, Unauthorized
 from relay.common.logging import configure_logging, get_logger
 from relay.common.settings import get_settings
@@ -37,7 +38,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await app.state.rt.aclose()
 
 
-app = FastAPI(title="Relay", version="0.1.0", lifespan=lifespan,
+app = FastAPI(title="Relay", version=__version__, lifespan=lifespan,
               description="Durable, policy-enforced engineering agents.")
 
 
@@ -88,7 +89,8 @@ async def metrics() -> PlainTextResponse:
 
 Tenant = Annotated[str, Depends(tenant)]
 app.include_router(webhooks.router)
-for r in (runs.router, approvals.router, workflows.router):
+app.include_router(system.public_router)
+for r in (runs.router, approvals.router, workflows.router, system.router):
     app.include_router(r, dependencies=[Depends(tenant)])
 
 

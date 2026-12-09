@@ -51,6 +51,7 @@ class LocalSandbox:
         self.root = Path(root or tempfile.mkdtemp(prefix="relay-sbx-"))
         self.id = self.root.name
         self.workdir = str(self.root)
+        self.on_exec = None  # optional async (cmd, ExecResult, ms) hook, same as DockerSandbox
 
     def _path(self, path: str) -> Path:
         p = path.removeprefix(WORKSPACE).lstrip("/")
@@ -69,7 +70,10 @@ class LocalSandbox:
         except TimeoutError:
             proc.kill()
             return ExecResult(124, f"command timed out after {timeout_s}s", timed_out=True)
-        return ExecResult(proc.returncode or 0, out.decode("utf-8", errors="replace"))
+        res = ExecResult(proc.returncode or 0, out.decode("utf-8", errors="replace"))
+        if self.on_exec is not None:
+            await self.on_exec(cmd, res, 0.0)
+        return res
 
     async def read_file(self, path: str) -> str:
         return self._path(path).read_text(encoding="utf-8", errors="replace")

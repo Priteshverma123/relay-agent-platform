@@ -83,3 +83,19 @@ def scan_args(args: dict[str, Any], **kw: Any) -> list[ScanHit]:
 
     walk(args)
     return out
+
+
+def mask_secrets(text: str) -> str:
+    """Replace anything the outbound scanner would flag as a secret with a placeholder (used to quote
+    code back to humans, e.g. in review comments, without re-publishing a credential)."""
+    for name, pat in SECRET_PATTERNS:
+        text = pat.sub(f"[{name} redacted]", text)
+
+    def tok(m: re.Match[str]) -> str:
+        t = m.group(0)
+        return "[secret redacted]" if shannon_entropy(t) > 4.5 and not re.fullmatch(r"[0-9a-f]+", t) else t
+    text = _TOKENISH.sub(tok, text)
+    return _ASSIGN_SECRET.sub(lambda m: f"{m.group(1)}[redacted]{m.group(2)}", text)
+
+
+_ASSIGN_SECRET = re.compile(r"""(?i)(\b\w*(?:token|secret|password|passwd|api_key)\w*\s*=\s*["'])[^"']{6,}(["'])""")

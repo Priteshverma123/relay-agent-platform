@@ -47,7 +47,7 @@ async def run_analyzers(sb: Sandbox, files: list[str], changed: dict[str, set[in
                                else "medium", item.get("message", ""), category="bug"))
         r = await sb.exec(f"bandit -q -f json {' '.join(q(f) for f in py)}", timeout_s=180)
         try:
-            for item in json.loads(r.output or "{}").get("results", []):
+            for item in _json_obj(r.output).get("results", []):
                 out.append(Finding("bandit", _rel(item["filename"]), item["line_number"], item["test_id"],
                                    item["issue_severity"].lower(), item["issue_text"],
                                    confidence={"HIGH": 0.9, "MEDIUM": 0.7}.get(item["issue_confidence"], 0.5),
@@ -73,6 +73,19 @@ async def run_analyzers(sb: Sandbox, files: list[str], changed: dict[str, set[in
                            "critical", f"Possible hard-coded secret ({item.get('Description', '')})",
                            category="security"))
     return [f for f in out if f.line in changed.get(f.path, set())]
+
+
+def _json_obj(s: str) -> dict:  # type: ignore[type-arg]
+    """Tools print progress/warnings to stderr, which the sandbox merges into stdout: parse from the
+    first '{' to the last '}'."""
+    i, j = s.find("{"), s.rfind("}")
+    if i < 0 or j < i:
+        return {}
+    try:
+        d = json.loads(s[i:j + 1])
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
 
 
 def _json_list(s: str) -> list[dict]:  # type: ignore[type-arg]

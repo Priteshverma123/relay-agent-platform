@@ -1,0 +1,9 @@
+{
+  "number": 9,
+  "title": "test_invoice_total_with_tax is flaky",
+  "state": "open",
+  "user": {"login": "ci-bot"},
+  "author_association": "MEMBER",
+  "labels": [{"name": "flaky-test"}, {"name": "relay:fix"}],
+  "body": "CI marked `test_invoice_total_with_tax` as flaky twice this week (it passed on retry). Please investigate and stabilise it."
+}

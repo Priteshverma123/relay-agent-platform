@@ -1,0 +1,9 @@
+{
+  "number": 7,
+  "title": "Bulk discount not applied at exactly 10 units",
+  "state": "open",
+  "user": {"login": "maria-ops"},
+  "author_association": "MEMBER",
+  "labels": [{"name": "bug"}, {"name": "relay:fix"}],
+  "body": "Our pricing page says orders of **10 units or more** get 10% off, but an invoice for exactly 10 units shows no discount. 11 units works.\n\nThe failing test `tests/test_totals.py::test_discount_at_threshold` reproduces it.\n\nExpected: `bulk_discount_pct(10) == 10`."
+}

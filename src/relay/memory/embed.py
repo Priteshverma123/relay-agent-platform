@@ -27,7 +27,7 @@ class Embedder:
     def __init__(self, url: str | None, dim: int = 384) -> None:
         self.url, self.dim = (url.rstrip("/") if url else None), dim
         self.http = httpx.AsyncClient(timeout=30)
-        self.degraded = url is None
+        self.degraded = not url
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if self.url and not self.degraded:

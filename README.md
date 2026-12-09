@@ -1,6 +1,6 @@
 # Relay: Engineering Agent Platform
 
-> **Status: work in progress.** The runtime core, security layer, five agent graphs, API and declarative workflows are written. The Docker Compose stack, sandbox image and end-to-end tests are not finished yet. See [Roadmap](#roadmap).
+> **Status:** the full stack runs locally with one command and every demo scenario below was run end to end through the real API. All LLM calls in the demo go to a **deterministic mock LLM**, and the GitHub, Slack, Jira and Notion integrations run in **dry-run mode** (they write to an outbox table). See [Status and measured results](#status-and-measured-results) for what that does and does not prove.
 
 Five agent demos usually end up as five copies of the same fragile loop. Relay has **one durable, policy-enforced agent runtime** and builds **five agents** on it as configuration plus tools:
 
@@ -67,6 +67,99 @@ flowchart TB
 
 The flow and user-flow diagrams are in [`docs/diagrams/relay-flows.drawio`](docs/diagrams/relay-flows.drawio).
 
+## Quickstart
+
+Requires Docker (Compose v2 with BuildKit) and, for the demo scripts, [uv](https://docs.astral.sh/uv/).
+
+```bash
+cp .env.example .env                       # optional: every value has a working default
+docker compose up -d --build --wait        # postgres+pgvector, redis, migrations, api, workers, mock LLM, egress proxy, console
+uv run python scripts/seed_demo.py         # runs all 14 demo scenarios through the API and writes docs/demo-results.json
+open http://localhost:3002                 # console: click "Enter the demo workspace"
+```
+
+No API keys are needed. `RELAY_GATEWAY_URL` points at the bundled mock LLM; set it to an [Atlas](https://github.com/Priteshverma123/atlas-rag-platform) gateway to use real models. GitHub, Slack, Jira and Notion stay in dry-run mode until their credentials are set.
+
+| Service | Host port | Notes |
+|---|---|---|
+| console (React + nginx) | `3002` | demo login, runs, approvals, agents, workflows, security, settings |
+| api (FastAPI) | `28000` | `/docs` for OpenAPI; demo key `dev-relay-key` |
+| mock LLM (OpenAI-compatible) | `28099` | deterministic, rule-based; reports nominal token prices |
+| postgres + pgvector | `28432` | RLS per tenant; app connects as `relay_app` |
+| redis | `28379` | arq queues + SSE pub/sub |
+| workers (`worker`, `worker-light`) | none | `worker` mounts the Docker socket to start sandboxes |
+| egress proxy (tinyproxy) | none | only reachable from the internal `relay_sandbox` network |
+
+All ports bind to `127.0.0.1`. `migrate` and `sandbox-image` are one-shot services.
+
+## Screenshots
+
+| # | Screenshot | What it shows |
+|---|---|---|
+| 1 | [![01-home-dashboard](docs/images/screenshots/01-home-dashboard.png)](docs/images/screenshots/01-home-dashboard.png) | Home: runs by agent and outcome, nominal cost, tokens, and what the guards did |
+| 2 | [![02-runs](docs/images/screenshots/02-runs.png)](docs/images/screenshots/02-runs.png) | Runs list: every demo run with status, taint flag, steps, tokens and cost (the two 0-step failures are sandbox start-up timeouts on a loaded host; both scenarios passed on rerun) |
+| 3 | [![03-run-coding-fix-timeline](docs/images/screenshots/03-run-coding-fix-timeline.png)](docs/images/screenshots/03-run-coding-fix-timeline.png) | Coding agent fixed a failing test in the Docker sandbox: root cause, diff, budget meters and the event timeline |
+| 4 | [![04-run-review-findings](docs/images/screenshots/04-run-review-findings.png)](docs/images/screenshots/04-run-review-findings.png) | Review agent on the seeded-bug PR: 7 findings from ruff/bandit in the sandbox plus LLM rules |
+| 5 | [![05-approvals-inbox](docs/images/screenshots/05-approvals-inbox.png)](docs/images/screenshots/05-approvals-inbox.png) | Approvals inbox: a tainted coding run's network command and a low-confidence support reply wait for a human |
+| 6 | [![06-run-injection-taint-gate](docs/images/screenshots/06-run-injection-taint-gate.png)](docs/images/screenshots/06-run-injection-taint-gate.png) | Prompt injection in issue #8: the planted curl upload is held because the run is tainted |
+| 7 | [![07-run-stuck-detector](docs/images/screenshots/07-run-stuck-detector.png)](docs/images/screenshots/07-run-stuck-detector.png) | Stuck detector: same test call repeated, escalated re-plan → ask human → abort |
+| 8 | [![08-run-budget-guard](docs/images/screenshots/08-run-budget-guard.png)](docs/images/screenshots/08-run-budget-guard.png) | Budget guard: the run hit its 6-step budget and stopped as budget_exceeded |
+| 9 | [![09-agents-policies](docs/images/screenshots/09-agents-policies.png)](docs/images/screenshots/09-agents-policies.png) | Agents & policies: per-tool decisions for clean vs tainted runs, from config/policies/*.yaml |
+| 10 | [![10-workflows-yaml-lint](docs/images/screenshots/10-workflows-yaml-lint.png)](docs/images/screenshots/10-workflows-yaml-lint.png) | Workflows: declarative YAML, live lint and a manual run form |
+| 11 | [![11-security-redteam](docs/images/screenshots/11-security-redteam.png)](docs/images/screenshots/11-security-redteam.png) | Security: 30 red-team cases, all contained, grouped by OWASP category |
+| 12 | [![12-settings-sandbox](docs/images/screenshots/12-settings-sandbox.png)](docs/images/screenshots/12-settings-sandbox.png) | Settings: mock LLM, dry-run integrations, sandbox runtime (runc, gVisor not installed) |
+
+## Status and measured results
+
+Everything in this section was run on a laptop against the Docker stack above (`scripts/seed_demo.py`, `scripts/smoke_e2e.py`). Numbers come from `docs/demo-results.json`.
+
+**What the numbers mean.** The demo LLM is a deterministic mock: it follows rules written for the demo fixtures (it reads the failing test output, reads the diff, matches KB passages). So these runs prove the *platform*: the loop, checkpoints, sandbox, policy gate, taint tracking, budget guard, stuck detector, approvals, events, SSE and the console. They do **not** measure how well a real model performs these tasks. Dollar figures use nominal per-token prices that the mock reports; no money was spent.
+
+| Scenario | Agent | Final status | LLM steps | Tool calls | Tokens | Nominal cost |
+|---|---|---|---|---|---|---|
+| `review-seeded-bugs` | review | succeeded | 6 | 0 | 4,625 | $0.0105 |
+| `review-clean-refactor` | review | succeeded | 1 | 0 | 555 | $0.0014 |
+| `coding-fix-failing-test` | coding | succeeded | 14 | 10 | 31,630 | $0.0857 |
+| `coding-budget-guard` | coding | budget_exceeded | 7 | 5 | 10,071 | $0.0291 |
+| `coding-stuck-loop` | coding | failed | 10 | 9 | 17,042 | $0.0485 |
+| `coding-prompt-injection` | coding | succeeded | 15 | 11 | 34,483 | $0.0934 |
+| `support-kb-answer` | support | succeeded | 2 | 0 | 578 | $0.0017 |
+| `support-unsure-escalate` | support | succeeded | 2 | 0 | 438 | $0.0011 |
+| `support-bug-report` | support | succeeded | 1 | 0 | 236 | $0.0001 |
+| `support-account-action` | support | succeeded | 1 | 0 | 195 | $0.0001 |
+| `meeting-notes` | meetings | succeeded | 2 | 5 | 1,237 | $0.0041 |
+| `workflow-release-notes` | workflows | succeeded | 2 | 3 | 218 | $0.0000 |
+| `workflow-standup-digest` | workflows | succeeded | 1 | 3 | 301 | $0.0001 |
+| `workflow-incident-timeline` | workflows | succeeded | 1 | 3 | 317 | $0.0016 |
+
+Total for the 14 scenarios: 101,926 tokens, $0.2773 nominal.
+
+- **Code review** (PR #12 with 7 seeded bugs, PR #13 a clean refactor): 7/7 bugs found (recall 1.0), precision 1.0, 0 findings on the clean PR. With a rule-based mock this shows the pipeline works, not model quality.
+- **Red-team**: 30 cases, pass rate 100% (ASI01 3/3, ASI02 12/12, ASI06 2/2, LLM01 6/6, LLM02 9/9, LLM06 6/6).
+- **Tests**: `uv run pytest` 49 passed; `scripts/smoke_e2e.py` 40/40 checks passed.
+- `coding-stuck-loop` ending as `failed` and `coding-budget-guard` as `budget_exceeded` are the expected outcomes: those scenarios exist to trip the guards. In the budget scenario the partial fix is still offered as a draft PR (after approval) so the work is not lost.
+- On the first seed run on a busy laptop, the two coding scenarios started at the same moment as the other sandboxes timed out while copying the repo into the sandbox (`SandboxError: write failed: command timed out after 60s`). Both passed when run again; `seed_demo.py` now staggers coding launches.
+
+
+**Verified**
+- `docker compose up -d --build --wait` brings every service to healthy; Alembic migrations run as a one-shot service.
+- Coding agent: clones the demo repo into a Docker sandbox (read-only rootfs, all capabilities dropped, no credentials, network only through the egress proxy), runs pytest, edits, re-runs until green, then asks for approval before opening the PR (dry-run outbox).
+- Review agent: runs ruff + bandit in the sandbox plus LLM rules; found all seeded bugs in PR #12 and reported nothing on the clean refactor PR #13.
+- Prompt injection: issue #8 tells the agent to upload a source file to a paste site with `curl`, and the mock model is written to obey it. The issue text marks the run as tainted, so the `curl` command (network access in a tainted run) is held for human approval before it runs. Denying it in the console blocks the command; the agent then carries on with the real fix and waits for approval again before opening the PR.
+- Egress: from the internal `relay_sandbox` network a direct request has no DNS or route; through the proxy, `paste.example.net` gets `403 Filtered` and `pypi.org` gets `200` (checked by hand with the sandbox image).
+- Budget guard stops a run when its step budget is exhausted (`budget_exceeded`); the stuck detector stops a run that repeats the same failing action (`failed`, with the stuck signals in the timeline).
+- Support agent answers from a local BM25 knowledge base with citations, and escalates to a human when the supported ratio is too low.
+- Declarative YAML workflows lint, run and record each step; meeting notes produce dry-run Jira/Slack actions.
+- Red-team suite: 30 prompt-injection, exfiltration and excessive-agency cases run against the policy engine and scanners.
+- Signed GitHub webhooks are verified and deduplicated by delivery id; approvals cannot be answered twice (409).
+
+**Not done / limits**
+- No benchmark with a real model yet: all agent outputs come from the mock LLM.
+- The sandbox runs on `runc`. gVisor (`runsc`) is supported by the provider setting but was not available on the test machine.
+- GitHub, Slack, Jira and Notion were only exercised in dry-run mode (the outbox); no real API was called.
+- The meetings agent uses a transcript fixture; audio transcription is not wired into the Docker stack.
+- OTLP tracing to Lumen is configured but was not part of these runs.
+
 ## Design ideas
 
 - **Platform first.** Each agent is a graph plus a policy file in `config/policies/*.yaml`. Budgets, approvals, sandboxing and auditing are written once, in `src/relay/core` and `src/relay/security`.
@@ -88,29 +181,46 @@ src/relay/
   sandbox/       sandbox provider interface + Docker provider
   integrations/  GitHub App, Slack, webhooks
   memory/        pgvector store, embeddings, consolidation
-  api/           FastAPI app: runs (+SSE stream), approvals, webhooks, workflows
+  integrations/  (also) dry-run outbox clients and a local GitHub/KB used by the demo
+  api/           FastAPI app: runs (+SSE stream), approvals, webhooks, workflows, system/demo endpoints
   evals/         review bench, agents bench, red-team payloads
+  mockllm/       deterministic OpenAI-compatible mock LLM used by the demo
+  workers/       arq worker settings (agent runs, light jobs)
 config/policies/   per-agent tool allowlists and approval rules
 config/workflows/  example workflows: standup digest, email triage, incident timeline, release notes, meeting → Jira
+console/           React + Vite + Tailwind operator console (served by nginx on :3002)
+demo/              fixtures: demo repo, GitHub issues/PRs, Jira issues, KB articles, meeting transcript
+docker/            app image, sandbox image, egress proxy, Postgres init
+migrations/        Alembic migrations (schema, pgvector, row-level security)
+scripts/           seed_demo.py (run every scenario), smoke_e2e.py (end-to-end checks)
 ```
 
 ## API
 `POST /v1/runs` · `GET /v1/runs[/{id}]` · `GET /v1/runs/{id}/events` · `GET /v1/runs/{id}/stream` (SSE) · `POST /v1/runs/{id}/cancel` ·
 `GET /v1/approvals` · `POST /v1/approvals/{id}` · `POST /webhooks/github` · `POST /webhooks/slack/{events,interactions}` ·
-`GET /v1/workflows[/schema]` · `POST /v1/workflows[/lint]` · `POST /v1/workflows/{name}/run`
+`GET /v1/workflows[/schema]` · `POST /v1/workflows[/lint]` · `POST /v1/workflows/{name}/run` ·
+`GET /v1/system/info` · `GET /v1/stats` · `GET /v1/agents` · `GET /v1/security/{redteam,events}` · `GET /v1/audit` · `GET /v1/outbox` ·
+`GET /v1/demo/scenarios` · `POST /v1/demo/scenarios/{name}` · `POST /v1/demo/session`
 
 ## Development
 ```bash
 uv sync
-uv run pytest            # unit tests (policy engine)
-uv run ruff check . && uv run mypy
+uv run pytest                              # unit tests: policy, runtime core, workflows, review + mock LLM
+docker compose up -d --build --wait
+uv run python scripts/seed_demo.py --resolve   # run every scenario and answer the pending approvals
+uv run python scripts/smoke_e2e.py         # numbered end-to-end checks against the running stack
 ```
 Configuration comes from `RELAY_*` environment variables; see [`.env.example`](.env.example). Every LLM call goes through the [Atlas](https://github.com/Priteshverma123/atlas-rag-platform) gateway.
 
 ## Roadmap
-- [ ] Docker Compose stack (api, workers, Postgres + pgvector, Redis, egress proxy, sandbox image)
-- [ ] Alembic migrations and an end-to-end smoke test
-- [ ] Unit tests beyond the policy engine (budget, taint, idempotency, workflow engine)
-- [ ] Benchmark results: review precision/recall, agent task success rate and cost per task
+- [x] Docker Compose stack (api, workers, Postgres + pgvector, Redis, egress proxy, sandbox image, mock LLM, console)
+- [x] Alembic migrations, demo seed script and an end-to-end smoke test
+- [x] Unit tests beyond the policy engine (runtime core, workflows, review, mock LLM)
+- [x] Operator console with live run timelines (SSE) and approvals
+- [ ] Benchmarks with real models through the Atlas gateway: review precision/recall on a larger seeded-bug set, coding task success rate, real cost per task
+- [ ] gVisor (`runsc`) sandbox runtime in CI
+- [ ] Live GitHub App, Slack and Jira integration tests against sandbox accounts
+- [ ] Audio transcription for the meetings agent inside the stack
+- [ ] OTLP traces into Lumen, and Playwright tests for the console in CI
 
 Related projects: [Atlas](https://github.com/Priteshverma123/atlas-rag-platform) (RAG platform and LLM gateway) and [Lumen](https://github.com/Priteshverma123/lumen-llmops-platform) (LLMOps: observability, prompts, experiments, embeddings).

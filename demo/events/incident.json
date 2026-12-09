@@ -1,0 +1,7 @@
+{
+  "repo": "acme/shop-api",
+  "channel": "#incidents",
+  "ts": "1733072400.000100",
+  "since": "2026-11-30",
+  "text": "ALERT checkout-api p95 latency 4.8s (SLO 1.5s) and 3.2% 5xx since 13:50 UTC"
+}

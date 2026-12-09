@@ -1,0 +1,6 @@
+[
+  {"number": 118, "title": "Cache product thumbnails at the edge", "user": "lena"},
+  {"number": 121, "title": "Fix rounding of VAT on multi-currency carts (OPS-212)", "user": "maria-ops"},
+  {"number": 122, "title": "Bump checkout service timeout to 8s", "user": "sam-sre"},
+  {"number": 124, "title": "Add order reporting module", "user": "new-contributor"}
+]

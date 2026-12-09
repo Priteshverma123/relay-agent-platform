@@ -158,8 +158,10 @@ def dedupe(findings: list[Finding], existing_fingerprints: set[str] | None = Non
         dup = False
         for k in kept:
             if k.path == f.path and abs(k.line - f.line) <= 3:
+                # same location (±1 line) = the same defect reported twice (e.g. ruff and the LLM);
+                # nearby lines only merge when the wording overlaps: two different bugs can be adjacent
                 a, b = _tokens(k.message), _tokens(f.message)
-                if k.category == f.category or (a and b and len(a & b) / len(a | b) >= 0.4):
+                if abs(k.line - f.line) <= 1 or (a and b and len(a & b) / len(a | b) >= 0.4):
                     dup = True
                     break
         if not dup:

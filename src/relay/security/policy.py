@@ -129,6 +129,8 @@ class PolicyEngine:
             else:
                 decision = stricter(decision, Decision.APPROVE)
         elif assessment.risk == Risk.MEDIUM and tainted and rule.tool_class != ToolClass.READ:
+            if decision == Decision.ALLOW:
+                reasons.append("medium-risk action in a tainted run needs approval")
             decision = stricter(decision, Decision.APPROVE)
 
         if rule.tool_class in (ToolClass.WRITE_EXTERNAL, ToolClass.DANGEROUS) and rule.scan_outbound:

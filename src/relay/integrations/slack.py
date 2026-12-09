@@ -15,6 +15,8 @@ from relay.common.errors import UpstreamError
 
 
 class Slack:
+    live = True
+
     def __init__(self, token: str) -> None:
         self.http = httpx.AsyncClient(base_url="https://slack.com/api", timeout=20,
                                       headers={"Authorization": f"Bearer {token}"})

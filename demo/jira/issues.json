@@ -1,0 +1,6 @@
+[
+  {"key": "OPS-207", "summary": "Payment provider sandbox credentials expired", "status": "Blocked", "assignee": "Sam Rivera"},
+  {"key": "OPS-212", "summary": "VAT rounding on multi-currency carts", "status": "Done", "assignee": "Maria Lopez"},
+  {"key": "OPS-215", "summary": "Waiting on legal review of new export format", "status": "Blocked", "assignee": "Priya Shah"},
+  {"key": "OPS-219", "summary": "Edge cache invalidation for thumbnails", "status": "In Progress", "assignee": "Lena Park"}
+]

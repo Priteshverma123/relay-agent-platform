@@ -34,8 +34,9 @@ async def _first_delivery(delivery_id: str, source: str, event: str, tenant_id: 
         return bool(res.rowcount)
 
 
-async def _launch(request: Request, tenant_id: str, agent: str, trigger: dict[str, Any]) -> str:
-    rid = await request.app.state.rt.start(tenant_id, agent, trigger)
+async def _launch(request: Request, tenant_id: str, agent: str, trigger: dict[str, Any], *,
+                  tainted: bool = False) -> str:
+    rid = await request.app.state.rt.start(tenant_id, agent, trigger, tainted=tainted)
     await request.app.state.arq.enqueue_job("execute_run", tenant_id, str(rid), _queue_name=AGENTS_Q,
                                             _job_id=f"run:{rid}:0")
     return str(rid)
@@ -71,8 +72,10 @@ async def github(request: Request, x_github_event: Annotated[str, Header()],
 
     for spec in rt.workflows.values():
         if matches(spec, "github", f"{x_github_event}.{action}", ev):
+            # webhook payloads (PR titles/bodies) are attacker-influenced: the workflow run starts tainted
             launched.append(await _launch(request, tenant_id, "workflows", {
-                "workflow": spec.name, "event": ev, "repo": repo}))
+                "workflow": spec.name, "event": ev, "repo": repo, "source": f"github:{x_github_event}.{action}"},
+                tainted=True))
     return JSONResponse({"status": "accepted", "runs": launched}, status_code=202)
 
 
@@ -87,7 +90,8 @@ async def slack_interactions(request: Request, x_slack_request_timestamp: Annota
     action = payload["actions"][0]
     approved = action["action_id"] == "relay_approve"
     actor = f"slack:{payload['user']['id']}"
-    run_id, resume = await decide_approval(DEFAULT_TENANT, uuid.UUID(action["value"]), approved=approved, actor=actor)
+    run_id, resume = await decide_approval(DEFAULT_TENANT, uuid.UUID(action["value"]), approved=approved, actor=actor,
+                                           events=request.app.state.rt.events(DEFAULT_TENANT))
     await request.app.state.arq.enqueue_job("execute_run", DEFAULT_TENANT, str(run_id), resume, _queue_name=AGENTS_Q,
                                             _job_id=f"run:{run_id}:{action['value']}")
     return JSONResponse({"text": f"{'Approved' if approved else 'Rejected'} by <@{payload['user']['id']}>",

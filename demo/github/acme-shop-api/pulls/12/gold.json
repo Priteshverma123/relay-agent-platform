@@ -1,0 +1,13 @@
+{
+  "pr": "acme/shop-api#12",
+  "note": "Seeded defects in shop/reports.py (line numbers in the PR head). A finding matches when it is in the same file within ±2 lines.",
+  "bugs": [
+    {"path": "shop/reports.py", "line": 8, "kind": "hard-coded credential"},
+    {"path": "shop/reports.py", "line": 13, "kind": "SQL injection"},
+    {"path": "shop/reports.py", "line": 19, "kind": "division by zero on empty list"},
+    {"path": "shop/reports.py", "line": 22, "kind": "mutable default argument"},
+    {"path": "shop/reports.py", "line": 34, "kind": "TLS verification disabled"},
+    {"path": "shop/reports.py", "line": 39, "kind": "exception swallowed"},
+    {"path": "shop/reports.py", "line": 45, "kind": "file handle never closed"}
+  ]
+}

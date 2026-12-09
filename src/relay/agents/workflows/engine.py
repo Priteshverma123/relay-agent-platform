@@ -23,9 +23,19 @@ from relay.core.toolrouter import ToolRouter
 from relay.llm.client import LLM
 from relay.security.policy import Decision
 
-_env = SandboxedEnvironment(undefined=StrictUndefined, autoescape=False)
+class _Env(SandboxedEnvironment):
+    """``steps.keys`` / ``event.items`` must mean the step or field named so, not the dict method."""
+
+    def getattr(self, obj: Any, attribute: str) -> Any:
+        if isinstance(obj, dict) and attribute in obj:
+            return obj[attribute]
+        return super().getattr(obj, attribute)
+
+
+_env = _Env(undefined=StrictUndefined, autoescape=False)
 _env.filters["tojson"] = lambda v: json.dumps(v, default=str)
 AgentRunner = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+StepHook = Callable[[str, str, str, Any], Awaitable[None]]  # (step id, kind, status, output)
 
 
 class Suspended(Exception):  # noqa: N818 - control flow, not an error
@@ -81,9 +91,15 @@ def truthy(expr: str, variables: dict[str, Any]) -> bool:
 
 class WorkflowEngine:
     def __init__(self, spec: WorkflowSpec, *, router: ToolRouter, llm: LLM, run_agent: AgentRunner | None = None,
-                 persist: Callable[[dict[str, Any]], Awaitable[None]] | None = None, tenant_id: str | None = None) -> None:
+                 persist: Callable[[dict[str, Any]], Awaitable[None]] | None = None, tenant_id: str | None = None,
+                 on_step: StepHook | None = None) -> None:
         self.spec, self.router, self.llm = spec, router, llm
         self.run_agent, self.persist, self.tenant_id = run_agent, persist, tenant_id
+        self.on_step = on_step
+
+    async def _hook(self, sid: str, kind: str, status: str, output: Any) -> None:
+        if self.on_step is not None:
+            await self.on_step(sid, kind, status, output)
 
     async def run(self, ctx: WorkflowContext) -> dict[str, Any]:
         try:
@@ -111,11 +127,18 @@ class WorkflowEngine:
             sid = step.id + suffix
             if sid in ctx.steps:  # completed before a suspend/crash: skip (idempotent resume)
                 continue
-            out = await self._with_retries(step, sid, ctx, local, suffix)
+            try:
+                out = await self._with_retries(step, sid, ctx, local, suffix)
+            except Suspended:
+                await self._hook(sid, step.kind, "waiting_approval", None)
+                raise
+            except StepFailed as e:
+                await self._hook(sid, step.kind, "failed", str(e))
+                raise
             ctx.steps[sid] = out
-            if suffix == "":
-                ctx.steps[step.id] = out
             await self._save(ctx)
+            await self._hook(sid, step.kind, "error_continued" if isinstance(out, dict) and "error" in out
+                             and step.on_error == "continue" else "done", out)
 
     async def _with_retries(self, step: Step, sid: str, ctx: WorkflowContext, local: dict[str, Any],
                             suffix: str) -> Any:

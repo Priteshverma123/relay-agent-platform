@@ -1,0 +1,9 @@
+[project]
+name = "acme-invoicing"
+version = "0.3.0"
+description = "Invoice totals for the Acme order service (demo repository for the Relay coding agent)"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

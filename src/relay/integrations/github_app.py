@@ -24,6 +24,8 @@ API = "https://api.github.com"
 
 
 class GitHubApp:
+    live = True
+
     def __init__(self, app_id: str, private_key: str, *, api: str = API) -> None:
         self.app_id, self.private_key, self.api = app_id, private_key, api.rstrip("/")
         self.http = httpx.AsyncClient(timeout=30, headers={"Accept": "application/vnd.github+json",
@@ -84,6 +86,27 @@ class GitHubApp:
     async def get_file(self, inst: int, repo: str, path: str, ref: str) -> str:
         d = await self._req(inst, "GET", f"/repos/{repo}/contents/{path}?ref={ref}")
         return base64.b64decode(d["content"]).decode("utf-8", errors="replace")
+
+    async def search_prs(self, inst: int, repo: str, query: str) -> list[dict[str, Any]]:
+        d = await self._req(inst, "GET", "/search/issues", params={"q": f"repo:{repo} {query}", "per_page": 50})
+        return [{"number": i["number"], "title": i["title"], "user": i["user"]["login"]} for i in d.get("items", [])]
+
+    async def recent_deploys(self, inst: int, repo: str) -> list[dict[str, Any]]:
+        d = await self._req(inst, "GET", f"/repos/{repo}/deployments", params={"per_page": 20})
+        return [{"created_at": x["created_at"], "environment": x["environment"], "sha": x["sha"],
+                 "creator": x["creator"]["login"]} for x in d]
+
+    async def checkout(self, sandbox: Any, inst: int, repo: str, branch: str) -> str:
+        """Clone into the sandbox with a short-lived, single-repo, contents:read token passed via env
+        (never argv or disk). Returns the base commit sha."""
+        token = await self.scoped_read_token(inst, repo.split("/", 1)[1])
+        env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
+               "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: bearer {token}"}
+        r = await sandbox.exec(f"git clone --depth 50 --branch {branch} https://github.com/{repo}.git . "
+                               "&& git rev-parse HEAD", timeout_s=600, env=env)
+        if r.exit_code != 0:
+            raise UpstreamError(f"git clone failed: {r.output[-300:]}")
+        return r.output.strip().splitlines()[-1]
 
     # ------------------------------------------------------------------ writes (policy-gated)
     async def create_review(self, inst: int, repo: str, number: int, commit_sha: str, body: str,

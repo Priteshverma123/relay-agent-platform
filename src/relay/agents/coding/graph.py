@@ -70,18 +70,14 @@ def build_coding_graph(*, llm: LLM, router: ToolRouter, github: Any, sandbox: An
 
     async def setup(s: CodingState) -> dict[str, Any]:
         await events.append(run_id, Event(EventType.PHASE, {"phase": "setup"}))
-        issue = await github.get_issue(s["installation_id"], s["repo"], s["issue_number"]) if github else \
+        issue = await github.get_issue(s.get("installation_id", 0), s["repo"], s["issue_number"]) if github else \
             {"title": s.get("issue_title", ""), "body": s.get("issue_body", "")}
         router.taint.mark("issue_body")  # issue text is attacker-controllable in public repos
+        await events.append(run_id, Event(EventType.TAINTED, {"source": "issue_body",
+                                                              "issue": f"{s.get('repo', '')}#{s.get('issue_number', '')}"}))
         if github:
-            owner_repo = s["repo"].split("/", 1)[1]
-            token = await github.scoped_read_token(s["installation_id"], owner_repo)
-            env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader",
-                   "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: bearer {token}"}
-            r = await sandbox.exec(f"git clone --depth 50 --branch {s.get('base_branch', 'main')} "
-                                   f"https://github.com/{s['repo']}.git . && git rev-parse HEAD", timeout_s=600,
-                                   env=env)
-            base_sha = r.output.strip().splitlines()[-1] if r.exit_code == 0 else ""
+            base_sha = await github.checkout(sandbox, s.get("installation_id", 0), s["repo"],
+                                             s.get("base_branch", "main"))
         else:
             base_sha = (await sandbox.exec("git rev-parse HEAD", timeout_s=30)).output.strip()
         rmap = await repo_map_from_sandbox(sandbox, f"{issue.get('title', '')}\n{issue.get('body', '')}")
@@ -98,8 +94,7 @@ def build_coding_graph(*, llm: LLM, router: ToolRouter, github: Any, sandbox: An
             {"role": "system", "content": "Plan a minimal, test-driven fix. Be concrete about files."},
             {"role": "user", "content": task_text(s)}], Plan, max_tokens=1200, tenant_id=tenant_id)
         router.budget.charge_llm(resp.tokens, resp.cost_usd)
-        await events.append(run_id, Event(EventType.PHASE, {"phase": "plan", "plan": p.model_dump()},
-                                          tokens=resp.tokens, cost_usd=resp.cost_usd))
+        await events.append(run_id, Event(EventType.PHASE, {"phase": "plan", "plan": p.model_dump()}))
         return {"plan": p.model_dump()}
 
     async def plan_gate(s: CodingState) -> dict[str, Any]:
@@ -126,7 +121,7 @@ def build_coding_graph(*, llm: LLM, router: ToolRouter, github: Any, sandbox: An
         router.budget.charge_llm(0, rep.cost_usd)
         serious = [f for f in rep.findings if f.severity in ("high", "critical")]
         await events.append(run_id, Event(EventType.PHASE, {"phase": "self_review", "findings": len(rep.findings),
-                                                            "serious": len(serious)}, cost_usd=rep.cost_usd))
+                                                            "serious": len(serious)}))
         out: dict[str, Any] = {"diff": diff, "review": {"findings": [f.message for f in rep.findings]}}
         if serious and s.get("fix_rounds", 0) < 1 and not router.budget.status().exhausted:
             notes = "\n".join(f"- {f.path}:{f.line} {f.message}" for f in serious)
@@ -141,7 +136,8 @@ def build_coding_graph(*, llm: LLM, router: ToolRouter, github: Any, sandbox: An
     async def verify(s: CodingState) -> dict[str, Any]:
         cmd = router.ctx.services.get("test_command", "python -m pytest -q -x --no-header -p no:cacheprovider")
         r = await sandbox.exec(cmd, timeout_s=1200)
-        await events.append(run_id, Event(EventType.PHASE, {"phase": "verify", "exit_code": r.exit_code}))
+        await events.append(run_id, Event(EventType.PHASE, {"phase": "verify", "exit_code": r.exit_code,
+                                                            "tests_passed": r.exit_code == 0}))
         return {"tests_passed": r.exit_code == 0, "test_output": r.output[-3000:]}
 
     async def publish_gate(s: CodingState) -> dict[str, Any]:
@@ -152,6 +148,8 @@ def build_coding_graph(*, llm: LLM, router: ToolRouter, github: Any, sandbox: An
         await events.append(run_id, Event(EventType.DECISION, {"tool": "open_pr", **d.to_dict()}))
         if d.decision == Decision.DENY or dry_run:
             return {"publish_approved": False}
+        if s.get("status") == "aborted" and not s.get("tests_passed"):
+            return {"publish_approved": False}  # an aborted run with failing tests isn't worth a reviewer's time
         if d.decision == Decision.APPROVE:
             reply = interrupt({"kind": "tool_calls", "calls": [{"call_id": "open_pr", "tool": "open_pr",
                                                                 "args": {"repo": s.get("repo")}, **d.to_dict()}],
@@ -159,23 +157,39 @@ def build_coding_graph(*, llm: LLM, router: ToolRouter, github: Any, sandbox: An
             return {"publish_approved": "open_pr" in (reply or {}).get("approved", [])}
         return {"publish_approved": True}
 
-    async def publish(s: CodingState) -> dict[str, Any]:
+    def final_status(s: CodingState) -> str:
+        """done only if the change verifies; budget exits stay 'partial', stuck/aborted stay 'aborted'."""
         status = s.get("status") or "done"
+        if status == "running":
+            status = "done"
+        if status == "done" and not s.get("tests_passed"):
+            status = "failed"
+        return status
+
+    async def publish(s: CodingState) -> dict[str, Any]:
+        status = final_status(s)
+        await events.append(run_id, Event(EventType.PHASE, {"phase": "publish", "approved": bool(s.get("publish_approved")),
+                                                            "status": status}))
         if not s.get("publish_approved") or not github:
-            return {"status": status if status != "running" else "done",
-                    "result": s.get("result") or "no PR opened", "outcome": {"diff": s.get("diff", "")[:50000]}}
+            note = "no PR opened" + (" (no changes)" if not s.get("diff") else " (not approved)" if s.get("diff") else "")
+            return {"status": status, "result": s.get("result") or note}
         porcelain = await sandbox.exec("git status --porcelain", timeout_s=60)
         files: dict[str, str | None] = {}
         for line in porcelain.output.splitlines():
             code, path = line[:2], line[3:].strip()
             if " -> " in path:
                 path = path.split(" -> ", 1)[1]
-            files[path] = None if "D" in code else await sandbox.read_file(path)
+            if path.endswith((".pyc", ".pyo")) or "__pycache__/" in path:
+                continue  # build artefacts never belong in a PR
+            content = None if "D" in code else await sandbox.read_file(path)
+            if content is not None and "\x00" in content:
+                continue  # binary file: the Git Data API path here is text-only
+            files[path] = content
         branch = f"relay/issue-{s['issue_number']}-{str(run_id)[:8]}"
         spent = router.budget.spent.to_dict()
-        await github.commit_files(s["installation_id"], s["repo"], branch, s["base_sha"], files,
+        await github.commit_files(s.get("installation_id", 0), s["repo"], branch, s["base_sha"], files,
                                   f"fix: {s.get('issue_title', '')[:60]} (#{s['issue_number']})")
-        partial = status in ("partial", "aborted") or not s.get("tests_passed")
+        partial = status != "done"
         body = (f"Closes #{s['issue_number']} (draft by Relay{' · ⚠️ partial' if partial else ''})\n\n"
                 f"### Summary\n{s.get('result', '')[:3000]}\n\n### Plan\n" +
                 "".join(f"- {x}\n" for x in s.get("plan", {}).get("steps", [])) +
@@ -183,11 +197,11 @@ def build_coding_graph(*, llm: LLM, router: ToolRouter, github: Any, sandbox: An
                 f"```\n{s.get('test_output', '')[-1500:]}\n```\n\n### Self-review\n" +
                 ("".join(f"- {m[:200]}\n" for m in s.get("review", {}).get("findings", [])) or "no findings\n") +
                 f"\n<sub>run `{run_id}` · ${spent['usd']:.3f} · {spent['steps']} steps · {spent['wall_s']}s</sub>")
-        pr = await github.open_draft_pr(s["installation_id"], s["repo"], branch, s.get("base_branch", "main"),
+        pr = await github.open_draft_pr(s.get("installation_id", 0), s["repo"], branch, s.get("base_branch", "main"),
                                         f"[Relay] {s.get('issue_title', '')[:80]}", body)
         await events.append(run_id, Event(EventType.OBSERVATION, {"tool": "open_pr", "url": pr.get("html_url")}))
-        return {"pr_url": pr.get("html_url", ""), "status": "partial" if partial else "done",
-                "result": f"Opened draft PR {pr.get('html_url')}"}
+        return {"pr_url": pr.get("html_url", ""), "status": status,
+                "result": (s.get("result", "") + f"\n\nOpened draft PR {pr.get('html_url')}").strip()}
 
     g.add_node("setup", setup)
     g.add_node("plan", plan)

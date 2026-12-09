@@ -1,0 +1,172 @@
+# Relay: full stack in Docker.
+#   cp .env.example .env                 # optional: integration credentials (all optional)
+#   docker compose up -d --build --wait  # postgres+pgvector, redis, migrations, mock LLM, egress proxy,
+#                                        # sandbox image, api, workers, console (http://localhost:3002)
+#   uv run python scripts/seed_demo.py   # run every demo scenario through the API
+# Ports bind to 127.0.0.1 only. Images are pinned; bump deliberately.
+name: relay
+
+x-app: &app
+  image: relay:${RELAY_VERSION:-dev}
+  pull_policy: never          # built once, by the `api` service below
+  env_file:
+    - path: .env
+      required: false
+  environment: &app-env
+    RELAY_DATABASE_URL: postgresql+asyncpg://relay_app:${RELAY_APP_DB_PASSWORD:-relay_app}@postgres:5432/relay
+    RELAY_DATABASE_ADMIN_URL: postgresql+asyncpg://relay:${POSTGRES_PASSWORD:-relay}@postgres:5432/relay
+    RELAY_REDIS_URL: redis://redis:6379/0
+    # Default LLM backend: Relay's deterministic mock (no keys, no cost). Point this at the Atlas
+    # gateway (e.g. http://host.docker.internal:8090) to run the same agents on real models.
+    RELAY_GATEWAY_URL: ${RELAY_GATEWAY_URL:-http://mockllm:8099}
+    RELAY_CONFIG_DIR: /app/config
+    RELAY_DEMO_DIR: /app/demo
+    RELAY_SANDBOX_IMAGE: relay-sandbox:${RELAY_VERSION:-dev}
+    RELAY_SANDBOX_NETWORK: relay_sandbox
+    RELAY_EGRESS_PROXY: http://egress-proxy:8888
+    RELAY_SANDBOX_RUNTIME: ${RELAY_SANDBOX_RUNTIME:-}     # "runsc" when gVisor is installed
+  restart: unless-stopped
+  depends_on: &app-deps
+    migrate: {condition: service_completed_successfully}
+    redis: {condition: service_healthy}
+    mockllm: {condition: service_healthy}
+
+services:
+  # ------------------------------------------------------------------ data plane
+  postgres:
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:pg16}
+    environment:
+      POSTGRES_DB: relay
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-relay}
+      RELAY_APP_DB_PASSWORD: ${RELAY_APP_DB_PASSWORD:-relay_app}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-28432}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: ${REDIS_IMAGE:-public.ecr.aws/docker/library/redis:7.4-alpine}
+    # noeviction: Redis holds job queues and idempotency keys, which must never be evicted.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes: [redisdata:/data]
+    ports: ["127.0.0.1:${REDIS_HOST_PORT:-28379}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------ one-shots
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  # Builds the image the Docker sandbox provider starts per run, then exits.
+  sandbox-image:
+    build: {context: ./docker/sandbox}
+    image: relay-sandbox:${RELAY_VERSION:-dev}
+    pull_policy: build
+    command: ["python", "-c", "import pytest, yaml; print('sandbox image ready')"]
+    network_mode: none
+    restart: "no"
+
+  # ------------------------------------------------------------------ LLM (mock) + egress
+  mockllm:
+    <<: *app
+    command: ["uvicorn", "relay.mockllm.app:app", "--host", "0.0.0.0", "--port", "8099"]
+    ports: ["127.0.0.1:${MOCKLLM_HOST_PORT:-28099}:8099"]
+    depends_on: {}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8099/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  egress-proxy:
+    build: {context: ./docker/egress-proxy}
+    image: relay-egress-proxy:${RELAY_VERSION:-dev}
+    pull_policy: build
+    networks: [default, sandbox]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------ application
+  api:
+    <<: *app
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    pull_policy: build
+    # one process: the async app is I/O bound; uvicorn's multi-process supervisor also kills children
+    # that import slowly on a busy host
+    command: ["uvicorn", "relay.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+    ports: ["127.0.0.1:${API_HOST_PORT:-28000}:8000"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8000/health/ready || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    deploy:
+      resources: {limits: {memory: 1g}}
+
+  # Runs/resumes agent graphs. Needs the Docker socket to create per-run sandbox containers
+  # (on Docker Desktop for Windows/macOS the VM's socket is /var/run/docker.sock).
+  worker:
+    <<: *app
+    command: ["arq", "relay.workers.main.AgentWorker"]
+    user: "10001:0"            # gid 0 = owner group of the Docker Desktop socket; no root uid
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    depends_on:
+      <<: *app-deps
+      sandbox-image: {condition: service_completed_successfully}
+      egress-proxy: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "arq --check relay.workers.main.AgentWorker"]
+      interval: 20s
+      timeout: 45s
+      retries: 10
+      start_period: 60s
+    deploy:
+      resources: {limits: {memory: 1g}}
+
+  worker-light:
+    <<: *app
+    command: ["arq", "relay.workers.main.LightWorker"]
+    healthcheck:
+      test: ["CMD-SHELL", "arq --check relay.workers.main.LightWorker"]
+      interval: 20s
+      timeout: 45s
+      retries: 10
+      start_period: 60s
+
+  # ------------------------------------------------------------------ web console
+  console:
+    build: {context: ./console}
+    image: relay-console:${RELAY_VERSION:-dev}
+    pull_policy: build
+    ports: ["127.0.0.1:${CONSOLE_HOST_PORT:-3002}:8080"]
+    depends_on:
+      api: {condition: service_healthy}
+    restart: unless-stopped
+
+networks:
+  default: {}
+  # Sandboxes join only this network. `internal: true` means no route to the outside world; the
+  # egress proxy (attached to both networks) is the single, allowlisted exit.
+  sandbox:
+    name: relay_sandbox
+    internal: true
+
+volumes:
+  pgdata: {}
+  redisdata: {}

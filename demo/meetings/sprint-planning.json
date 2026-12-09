@@ -1,0 +1,14 @@
+{
+  "attendees": ["Maria Lopez", "Sam Rivera", "Priya Shah", "Lena Park"],
+  "transcript": [
+    {"start": 2.0, "end": 9.5, "speaker": "Maria Lopez", "text": "Okay, let's start sprint planning. The big item is the checkout timeout incidents from last week."},
+    {"start": 10.0, "end": 19.0, "speaker": "Sam Rivera", "text": "Most failures were the payment provider taking more than five seconds. We decided to raise the checkout timeout to eight seconds and add a retry with jitter."},
+    {"start": 19.5, "end": 26.0, "speaker": "Maria Lopez", "text": "Sam, can you add the retry with jitter to the payment client by Wednesday?"},
+    {"start": 26.5, "end": 31.0, "speaker": "Sam Rivera", "text": "Yes, I'll add the retry with jitter to the payment client by Wednesday."},
+    {"start": 31.5, "end": 41.0, "speaker": "Priya Shah", "text": "On exports, legal still hasn't approved the new CSV format. I will follow up with legal on the export format by Friday."},
+    {"start": 41.5, "end": 50.0, "speaker": "Lena Park", "text": "For thumbnails we agreed to invalidate the edge cache on every product update instead of using a fixed TTL."},
+    {"start": 50.5, "end": 57.0, "speaker": "Lena Park", "text": "I'll write the cache invalidation hook by next week."},
+    {"start": 57.5, "end": 64.0, "speaker": "Maria Lopez", "text": "Do we need a feature flag for the new invalidation, or is it safe to ship directly?"},
+    {"start": 64.5, "end": 70.0, "speaker": "Maria Lopez", "text": "Let's park that question. Thanks everyone."}
+  ]
+}

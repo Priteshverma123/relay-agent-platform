@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from relay.common.errors import SandboxError
@@ -27,15 +29,31 @@ log = get_logger(__name__)
 LABEL = "relay.sandbox"
 
 
+ExecHook = Callable[[str, ExecResult, float], Awaitable[None]]
+
+
 class DockerSandbox:
-    def __init__(self, container: Any, settings: Settings) -> None:
+    def __init__(self, container: Any, settings: Settings, volume: str | None = None) -> None:
         self.c = container
         self.id = container.name
+        self.volume = volume
         self.workdir = WORKSPACE
         self.timeout_default = settings.sandbox_cmd_timeout_s
+        self.on_exec: ExecHook | None = None  # set by the runtime: every agent-visible command → run event
 
     async def exec(self, cmd: str, *, timeout_s: int = 300, cwd: str | None = None,
                    env: dict[str, str] | None = None) -> ExecResult:
+        t0 = time.perf_counter()
+        r = await self._exec(cmd, timeout_s=timeout_s, cwd=cwd, env=env)
+        if self.on_exec is not None:
+            try:
+                await self.on_exec(cmd, r, (time.perf_counter() - t0) * 1000)
+            except Exception:  # observability must never break the run
+                log.warning("sandbox_exec_hook_failed", exc_info=True)
+        return r
+
+    async def _exec(self, cmd: str, *, timeout_s: int = 300, cwd: str | None = None,
+                    env: dict[str, str] | None = None) -> ExecResult:
         # `timeout` inside the container kills runaway commands even if our client disconnects.
         wrapped = f"timeout --kill-after=5 {int(timeout_s)} bash -lc {q(cmd)}"
 
@@ -51,7 +69,7 @@ class DockerSandbox:
         return ExecResult(code, out.decode("utf-8", errors="replace"), timed_out=code == 124)
 
     async def read_file(self, path: str) -> str:
-        r = await self.exec(f"cat -- {q(path)}", timeout_s=30)
+        r = await self._exec(f"cat -- {q(path)}", timeout_s=30)
         if r.exit_code != 0:
             raise FileNotFoundError(path)
         return r.output
@@ -59,9 +77,9 @@ class DockerSandbox:
     async def write_file(self, path: str, content: str) -> None:
         b64 = base64.b64encode(content.encode()).decode()
         # chunk to stay under ARG_MAX for large files
-        await self.exec(f": > {q(path)}", timeout_s=30)
+        await self._exec(f"mkdir -p \"$(dirname {q(path)})\" && : > {q(path)}", timeout_s=30)
         for i in range(0, len(b64), 60_000):
-            r = await self.exec(f"mkdir -p \"$(dirname {q(path)})\" && printf %s {q(b64[i:i + 60_000])} "
+            r = await self._exec(f"mkdir -p \"$(dirname {q(path)})\" && printf %s {q(b64[i:i + 60_000])} "
                                 f"| base64 -d >> {q(path)}", timeout_s=60)
             if r.exit_code != 0:
                 raise SandboxError(f"write failed: {r.output[:300]}")
@@ -78,6 +96,11 @@ class DockerSandbox:
                 self.c.remove(force=True, v=True)
             except Exception:  # already gone
                 log.warning("sandbox_remove_failed", id=self.id)
+            if self.volume:  # named workspace volume: `v=True` only removes anonymous volumes
+                try:
+                    self.c.client.volumes.get(self.volume).remove(force=True)
+                except Exception:
+                    log.warning("sandbox_volume_remove_failed", volume=self.volume)
         await asyncio.to_thread(rm)
 
 
@@ -120,7 +143,14 @@ class DockerSandboxProvider:
             c = await asyncio.to_thread(get_or_create)
         except Exception as exc:
             raise SandboxError(f"cannot start sandbox: {exc}") from exc
-        return DockerSandbox(c, self.s)
+        return DockerSandbox(c, self.s, volume=f"{name}-ws")
+
+    def info(self) -> dict[str, Any]:
+        """Runtime facts for the console (is gVisor installed? which runtime is used?)."""
+        runtimes = sorted((self.client.info().get("Runtimes") or {}).keys())
+        return {"runtimes": runtimes, "gvisor_available": "runsc" in runtimes,
+                "runtime": self.s.sandbox_runtime or "runc (default)", "image": self.s.sandbox_image,
+                "network": self.s.sandbox_network, "egress_proxy": self.s.egress_proxy}
 
     async def janitor(self, max_age_s: int = 6 * 3600) -> int:
         """Remove sandboxes older than max_age_s (crash leftovers)."""
@@ -130,9 +160,13 @@ class DockerSandboxProvider:
             n = 0
             now = dt.datetime.now(dt.UTC)
             for c in self.client.containers.list(all=True, filters={"label": LABEL}):
-                created = dt.datetime.fromisoformat(c.attrs["Created"][:26].rstrip("Z") + "+00:00")
+                created = dt.datetime.fromisoformat(c.attrs["Created"][:19] + "+00:00")
                 if (now - created).total_seconds() > max_age_s:
                     c.remove(force=True, v=True)
+                    try:
+                        self.client.volumes.get(f"{c.name}-ws").remove(force=True)
+                    except Exception:
+                        pass
                     n += 1
             return n
         return await asyncio.to_thread(sweep)

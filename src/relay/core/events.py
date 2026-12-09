@@ -33,6 +33,9 @@ class EventType(StrEnum):
     CONDENSED = "condensed"
     TAINTED = "tainted"
     PHASE = "phase"  # graph node entered (planner, programmer, verifier, ...)
+    LLM_CALL = "llm_call"  # one gateway call: route, model, tokens, cost, latency (the only cost source)
+    SANDBOX = "sandbox"  # a command executed inside the sandbox container
+    EXTERNAL = "external_effect"  # a write to GitHub/Slack/Jira/Notion (dry-run or real)
     RUN_FINISHED = "run_finished"
 
 

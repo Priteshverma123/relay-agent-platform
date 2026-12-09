@@ -82,6 +82,14 @@ class WorkflowSpec(BaseModel):
     on_error: list[Step] = Field(default_factory=list)
     budget_usd: float = 0.25
 
+    @model_validator(mode="before")
+    @classmethod
+    def _yaml_on_key(cls, data: Any) -> Any:
+        """YAML 1.1 (PyYAML) reads a bare ``on:`` key as the boolean True (the GitHub Actions gotcha)."""
+        if isinstance(data, dict) and True in data and "on" not in data:
+            data = {("on" if k is True else k): v for k, v in data.items()}
+        return data
+
 
 def json_schema() -> dict[str, Any]:
     return WorkflowSpec.model_json_schema(by_alias=True)

@@ -86,7 +86,9 @@ class ToolRouter:
         async def run_one(p: PlannedCall) -> tuple[PlannedCall, ToolResult]:
             await self.events.append(self.run_id, Event(EventType.ACTION, {"call_id": p.call_id, "tool": p.tool,
                                                                            "args": p.args}))
-            await self.events.append(self.run_id, Event(EventType.DECISION, p.summary()))
+            await self.events.append(self.run_id, Event(EventType.DECISION, {
+                **p.summary(), "tainted": self.taint.tainted, "taint_sources": list(self.taint.sources),
+                "approved_by_human": p.call_id in approved and p.decision.decision == Decision.APPROVE}))
             d = p.decision.decision
             if d == Decision.DENY:
                 res.denied += 1

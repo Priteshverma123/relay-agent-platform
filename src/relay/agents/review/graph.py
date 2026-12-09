@@ -9,6 +9,7 @@ and by the seeded-bug benchmark.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
@@ -31,6 +32,7 @@ from relay.core.idempotency import IdempotencyStore, idempotency_key
 from relay.llm.client import LLM
 from relay.sandbox.base import Sandbox
 from relay.security.policy import Decision, PolicyEngine
+from relay.security.scanners import mask_secrets
 from relay.security.taint import TaintState
 
 
@@ -88,8 +90,11 @@ def build_review_graph(*, llm: LLM, github: Any, sandbox: Sandbox | None, engine
     taint = TaintState()
 
     async def load_pr(s: ReviewState) -> dict[str, Any]:
-        pr = await github.get_pr(s["installation_id"], s["repo"], s["number"])
-        diff = await github.get_pr_diff(s["installation_id"], s["repo"], s["number"])
+        pr = await github.get_pr(s.get("installation_id", 0), s["repo"], s["number"])
+        diff = await github.get_pr_diff(s.get("installation_id", 0), s["repo"], s["number"])
+        await events.append(run_id, Event(EventType.PHASE, {"phase": "load_pr", "title": pr.get("title", ""),
+                                                            "files": len(parse_diff(diff)),
+                                                            "author": (pr.get("user") or {}).get("login")}))
         is_fork = pr["head"]["repo"]["full_name"] != pr["base"]["repo"]["full_name"]
         outsider = pr.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR")
         if is_fork or outsider:
@@ -106,7 +111,7 @@ def build_review_graph(*, llm: LLM, github: Any, sandbox: Sandbox | None, engine
             if p.status == "deleted" or p.binary:
                 continue
             try:
-                text = await github.get_file(s["installation_id"], s["repo"], p.path, s["head_sha"])
+                text = await github.get_file(s.get("installation_id", 0), s["repo"], p.path, s["head_sha"])
             except Exception:
                 continue
             if len(text) < 300_000:
@@ -116,19 +121,24 @@ def build_review_graph(*, llm: LLM, github: Any, sandbox: Sandbox | None, engine
         return {"sources": sources}
 
     async def review(s: ReviewState) -> dict[str, Any]:
-        await events.append(run_id, Event(EventType.PHASE, {"phase": "review"}))
         rep = await review_diff(llm, s["diff"], sources=s.get("sources"), sandbox=sandbox, title=s.get("title", ""),
                                 body=s.get("body", ""), tenant_id=tenant_id)
         existing = existing_fingerprints([c.get("body", "") for c in await github.list_review_comments(
-            s["installation_id"], s["repo"], s["number"])]) if not dry_run else set()
-        findings = [f for f in rep.findings if f.fingerprint not in existing]
+            s.get("installation_id", 0), s["repo"], s["number"])]) if not dry_run else set()
+        # never quote a credential back into a PR comment (the outbound scanner would block the post)
+        findings = [dataclasses.replace(f, message=mask_secrets(f.message),
+                                        suggestion=mask_secrets(f.suggestion) if f.suggestion else None)
+                    for f in rep.findings if f.fingerprint not in existing]
         risk = rep.risk or RiskScore(0, "low")
         summary = (f"### Relay review · risk **{risk.level}** ({risk.score}/100)\n" +
                    "".join(f"- {r}\n" for r in risk.reasons) +
                    f"\n{len(findings)} finding(s) after verification (dropped: "
                    f"{', '.join(f'{k}={v}' for k, v in rep.dropped.items() if v) or 'none'}).")
-        await events.append(run_id, Event(EventType.MESSAGE, {"findings": len(findings), "risk": risk.score},
-                                          cost_usd=rep.cost_usd))
+        await events.append(run_id, Event(EventType.PHASE, {
+            "phase": "review", "findings": len(findings), "risk": risk.score, "level": risk.level,
+            "diff_mode": rep.diff_mode, "files_reviewed": rep.files_reviewed, "dropped": rep.dropped,
+            "by_source": {src: sum(1 for f in findings if f.source == src)
+                          for src in sorted({f.source for f in findings})}}))
         return {"findings": [_finding_dict(f) for f in findings],
                 "risk": {"score": risk.score, "level": risk.level, "reasons": risk.reasons}, "summary": summary}
 
@@ -158,8 +168,8 @@ def build_review_graph(*, llm: LLM, github: Any, sandbox: Sandbox | None, engine
         key = idempotency_key(run_id, "post_review", args)
         if (cached := await idem.get(key)) is not None:
             return {"posted": cached, "status": "done", "result": "already posted"}
-        r = await github.create_review(s["installation_id"], s["repo"], s["number"], s["head_sha"], s["summary"],
-                                       comments)
+        r = await github.create_review(s.get("installation_id", 0), s["repo"], s["number"], s["head_sha"],
+                                       s["summary"], comments)
         posted = {"review_id": r.get("id"), "comments": len(comments)}
         await idem.put(key, posted)
         await events.append(run_id, Event(EventType.OBSERVATION, {"tool": "post_review", **posted}))
